@@ -1,3 +1,4 @@
+
 import os
 import re
 import json
@@ -9,7 +10,8 @@ from urllib.parse import urljoin
 
 TOKEN = os.environ["BOT_TOKEN"]
 CHANNEL = "@nezaconnoe"
-SOURCE_URL = "https://t.me/s/rhymesplus"
+
+SOURCES = ["rhymesplus", "rhymestg"]
 SEEN_FILE = "seen.json"
 
 HEADERS = {
@@ -22,9 +24,9 @@ API = f"https://api.telegram.org/bot{TOKEN}"
 def clean_text(text):
     text = text or ""
 
-    # Удаляем все ссылки и юзернеймы
     patterns = [
-        r"(?i)\b(?:https?://|http://|www\.)\S+",
+        r"(?i)\bhttps?://\S+",
+        r"(?i)\bwww\.\S+",
         r"(?i)\b(?:t\.me|telegram\.me)/\S+",
         r"(?<![\w])@[A-Za-z0-9_]{3,}",
         r"(?i)\b[a-z0-9][a-z0-9.-]*\.(?:com|ru|net|org|io|me|рф)(?:/\S*)?",
@@ -33,7 +35,6 @@ def clean_text(text):
     for pattern in patterns:
         text = re.sub(pattern, "", text)
 
-    # Убираем название исходного канала
     text = re.sub(
         r"(?i)Рифмы\s*(?:и|&)\s*Панчи",
         "",
@@ -56,12 +57,18 @@ def is_ad_or_service_post(text):
         "подпишись на канал",
         "подпишитесь на канал",
         "сетка наших каналов",
+        "наши каналы",
         "нужна реклама",
         "купить рекламу",
         "реклама в канале",
-        "изучи информацию",
-        "от создателей",
         "для сотрудничества",
+        "по вопросам рекламы",
+        "прайс на рекламу",
+        "стоимость рекламы",
+        "рекламное размещение",
+        "переходи в наш канал",
+        "вступай в нашу группу",
+        "подписывайся на нас",
     ]
 
     return any(phrase in value for phrase in blocked_phrases)
@@ -70,7 +77,8 @@ def is_ad_or_service_post(text):
 def load_seen():
     try:
         with open(SEEN_FILE, "r", encoding="utf-8") as file:
-            return set(json.load(file))
+            data = json.load(file)
+            return set(data) if isinstance(data, list) else set()
     except (OSError, ValueError):
         return set()
 
@@ -117,16 +125,18 @@ def get_photo_urls(message):
     return urls
 
 
-def read_posts():
+def read_posts(source):
+    source_url = f"https://t.me/s/{source}"
+
     response = requests.get(
-        SOURCE_URL,
+        source_url,
         headers=HEADERS,
         timeout=30
     )
     response.raise_for_status()
 
     soup = BeautifulSoup(response.text, "html.parser")
-    posts = {}
+    posts = []
 
     for wrapper in soup.select(".tgme_widget_message_wrap"):
         message = wrapper.select_one(".tgme_widget_message")
@@ -134,9 +144,9 @@ def read_posts():
         if not message:
             continue
 
-        post_id = get_post_id(message)
+        telegram_id = get_post_id(message)
 
-        if not post_id:
+        if not telegram_id:
             continue
 
         text_element = message.select_one(
@@ -146,7 +156,6 @@ def read_posts():
         text = ""
 
         if text_element:
-            # Ссылки удалятся при очистке текста
             text = text_element.get_text("\n", strip=True)
 
         text = clean_text(text)
@@ -160,20 +169,19 @@ def read_posts():
         )
 
         if video_marker and not video_url:
-            print("Видео недоступно:", post_id)
+            print("Видео недоступно:", source, telegram_id)
             continue
 
-        posts[post_id] = {
-            "id": post_id,
+        posts.append({
+            "id": f"{source}:{telegram_id}",
+            "telegram_id": int(telegram_id),
+            "source": source,
             "text": text,
             "video": video_url,
             "photos": photo_urls
-        }
+        })
 
-    return sorted(
-        posts.values(),
-        key=lambda post: int(post["id"])
-    )
+    return sorted(posts, key=lambda post: post["telegram_id"])
 
 
 def telegram_request(method, data=None, files=None):
@@ -335,21 +343,44 @@ def publish(post):
 
 def main():
     seen = load_seen()
+    all_posts = []
 
-    print("Проверяем канал...")
+    print("Проверяем два источника...")
 
-    try:
-        posts = read_posts()
-    except Exception as error:
-        print("Ошибка чтения:", error)
+    for source in SOURCES:
+        try:
+            posts = read_posts(source)
+            print(source, "- найдено публикаций:", len(posts))
+            all_posts.extend(posts)
+        except Exception as error:
+            print("Ошибка чтения", source, ":", error)
+
+    if not all_posts:
+        print("Публикаций не получено.")
+        return
+
+    # Первый запуск новой версии: запоминаем старые публикации,
+    # чтобы не пересылать историю повторно.
+    if not any(":" in item for item in seen):
+        for post in all_posts:
+            seen.add(post["id"])
+
+        save_seen(seen)
+        print("Первичная настройка завершена.")
+        print("Существующие публикации запомнены.")
+        print("Новые новости начнут отправляться со следующей проверки.")
         return
 
     new_posts = [
-        post for post in posts
+        post for post in all_posts
         if post["id"] not in seen
     ]
 
-    filtered_posts = []
+    new_posts.sort(
+        key=lambda post: post["telegram_id"]
+    )
+
+    print("Новых публикаций:", len(new_posts))
 
     for post in new_posts:
         if is_ad_or_service_post(post["text"]):
@@ -362,13 +393,6 @@ def main():
             print("Пропущена пустая публикация:", post["id"])
             continue
 
-        filtered_posts.append(post)
-
-    new_posts = filtered_posts
-
-    print("Новых публикаций:", len(new_posts))
-
-    for post in new_posts:
         if publish(post):
             seen.add(post["id"])
             save_seen(seen)
