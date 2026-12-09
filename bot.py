@@ -1,10 +1,11 @@
+
 import os
 import re
 import json
 import time
 import requests
 from bs4 import BeautifulSoup
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urldefrag
 
 BOT_TOKEN = os.environ["BOT_TOKEN"]
 GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
@@ -12,8 +13,7 @@ GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
 CHANNEL = "@nezaconnoe"
 MODEL = "gemini-2.5-flash"
 SEEN_FILE = "seen.json"
-
-FEED = "https://news.google.com/rss/search?q=site%3Aklops.ru&hl=ru&gl=RU&ceid=RU:ru"
+SOURCE = "https://t.me/s/klops_news"
 
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0 Safari/537.36"
@@ -37,46 +37,33 @@ def save_seen(seen):
 
 
 def get_articles():
-    print("Получаем новости Клопс через Google News RSS...")
-    r = s.get(FEED, timeout=30)
+    print("Читаем канал Клопс...")
+    r = s.get(SOURCE, timeout=35)
     r.raise_for_status()
 
-    soup = BeautifulSoup(r.content, "xml")
-    items = soup.find_all("item")
+    soup = BeautifulSoup(r.text, "html.parser")
     result = {}
 
-    print("Записей в ленте:", len(items))
+    posts = soup.select(".tgme_widget_message_wrap")
+    print("Постов найдено:", len(posts))
 
-    for item in items[:40]:
-        link = item.find("link")
-        title = item.find("title")
-
-        if not link or not title:
+    for post in posts:
+        text_el = post.select_one(".tgme_widget_message_text")
+        if not text_el:
             continue
 
-        google_url = link.get_text(strip=True)
-        headline = title.get_text(" ", strip=True)
+        for a in text_el.select("a[href]"):
+            href = a.get("href", "").strip()
+            host = (urlparse(href).hostname or "").lower()
 
-        try:
-            page = s.get(
-                google_url,
-                timeout=25,
-                allow_redirects=True
-            )
-            final_url = page.url
-            host = urlparse(final_url).netloc.lower()
+            if host == "klops.ru" or host.endswith(".klops.ru"):
+                clean_url = urldefrag(href)[0].split("?")[0]
+                headline = text_el.get_text(" ", strip=True)
+                result[clean_url] = headline[:300]
+                print("Найдена статья:", headline[:100])
+                break
 
-            if host not in ("klops.ru", "www.klops.ru"):
-                continue
-
-            final_url = final_url.split("?")[0].split("#")[0]
-            result[final_url] = headline
-            print("Найдена:", headline)
-
-        except Exception as e:
-            print("Не удалось открыть ссылку:", str(e)[:200])
-
-    print("Новостей Клопс найдено:", len(result))
+    print("Статей найдено:", len(result))
     return list(result.items())
 
 
@@ -100,18 +87,12 @@ def extract_article(url):
     if tag:
         description = tag.get("content", "")
 
-    for x in soup.select(
-        "script,style,nav,footer,header,aside,form,iframe"
-    ):
+    for x in soup.select("script,style,nav,footer,header,aside,form,iframe"):
         x.decompose()
 
     body = ""
 
-    for selector in [
-        '[itemprop="articleBody"]',
-        "article",
-        "main"
-    ]:
+    for selector in ['[itemprop="articleBody"]', "article", "main"]:
         el = soup.select_one(selector)
         if el:
             candidate = el.get_text("\n", strip=True)
@@ -134,29 +115,25 @@ def rewrite(article):
     prompt = f"""
 Ты профессиональный редактор новостного Telegram-канала.
 
-Напиши полноценную самостоятельную новость на русском языке.
+Создай полноценную самостоятельную новость на русском языке.
 
 Требования:
-- Не сухой краткий пересказ.
 - Сохрани важные факты, даты, имена, цифры и подробности.
 - Объясни, что произошло и что известно.
 - Пиши грамотно, живо и понятно.
 - Не копируй предложения оригинала.
 - Ничего не выдумывай.
 - Не выдавай предположения за факты.
-- Не добавляй ссылки, адреса сайтов и чужие аккаунты.
+- Не добавляй ссылки, сайты и чужие аккаунты.
 - Не упоминай источник.
-- Не добавляй рекламу и призывы подписаться.
 
 Не публикуй рекламу, гороскопы, рецепты, афиши,
 конкурсы, опросы и развлекательные подборки.
 Если материал не новость — ответь только SKIP.
 
 Формат:
-Точный выразительный заголовок.
-Затем 2–5 полноценных абзацев.
-Ориентир 700–1200 знаков.
-Если деталей много, можно больше.
+Выразительный заголовок и 2–5 полноценных абзацев.
+Ориентир 700–1200 знаков, если деталей достаточно.
 
 ЗАГОЛОВОК:
 {article["title"]}
@@ -168,10 +145,7 @@ def rewrite(article):
 {article["body"]}
 """
 
-    url = (
-        "https://generativelanguage.googleapis.com/"
-        f"v1beta/models/{MODEL}:generateContent"
-    )
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{MODEL}:generateContent"
 
     r = requests.post(
         url,
@@ -187,9 +161,7 @@ def rewrite(article):
     )
 
     if not r.ok:
-        raise RuntimeError(
-            f"Gemini HTTP {r.status_code}: {r.text[:500]}"
-        )
+        raise RuntimeError(f"Gemini HTTP {r.status_code}: {r.text[:400]}")
 
     data = r.json()
     candidates = data.get("candidates", [])
@@ -198,28 +170,28 @@ def rewrite(article):
         raise RuntimeError("Gemini не вернул ответ")
 
     parts = candidates[0].get("content", {}).get("parts", [])
-    text = "\n".join(p.get("text", "") for p in parts).strip()
+    result = "\n".join(p.get("text", "") for p in parts).strip()
 
-    if not text:
+    if not result:
         raise RuntimeError("Пустой ответ Gemini")
 
-    if text.upper().startswith("SKIP"):
+    if result.upper().startswith("SKIP"):
         return None
 
-    text = re.sub(r"https?://\S+", "", text)
-    text = re.sub(r"www\.\S+", "", text)
-    text = re.sub(r"@[A-Za-z0-9_]+", "", text)
+    result = re.sub(r"https?://\S+", "", result)
+    result = re.sub(r"www\.\S+", "", result)
+    result = re.sub(r"@[A-Za-z0-9_]+", "", result)
 
-    return text.strip()
+    return result.strip()
 
 
-def send_telegram(text):
+def send_telegram(message):
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
 
-    while text:
-        part = text[:4000]
+    while message:
+        part = message[:4000]
 
-        if len(text) > 4000:
+        if len(message) > 4000:
             cut = part.rfind("\n")
             if cut > 1000:
                 part = part[:cut]
@@ -239,28 +211,27 @@ def send_telegram(text):
         if not r.json().get("ok"):
             raise RuntimeError("Telegram не принял сообщение")
 
-        text = text[len(part):].strip()
+        message = message[len(part):].strip()
 
 
 def main():
-    print("=== ЗАПУСК БОТА КЛОПС ===")
+    print("=== АВТОМАТИЧЕСКАЯ ПРОВЕРКА КЛОПС ===")
 
     seen = load_seen()
     articles = get_articles()
 
     if not articles:
-        print("Новостей не найдено. История не изменена.")
+        print("Статьи не найдены. История не изменена.")
         return
 
     if "initialized" not in seen:
-        for url, title in articles:
+        for url, headline in articles:
             seen.add(url)
 
         seen.add("initialized")
         save_seen(seen)
 
-        print("Первичная настройка завершена.")
-        print("Старые новости пропущены.")
+        print("Первичная настройка завершена. Старые новости пропущены.")
         return
 
     new_items = [
@@ -269,7 +240,7 @@ def main():
         if url not in seen
     ]
 
-    print("Новых публикаций:", len(new_items))
+    print("Новых статей:", len(new_items))
 
     for url, headline in reversed(new_items):
         try:
@@ -286,7 +257,7 @@ def main():
             if not result:
                 seen.add(url)
                 save_seen(seen)
-                print("Не подходит для публикации.")
+                print("Материал не подходит.")
                 continue
 
             send_telegram(result)
@@ -298,7 +269,7 @@ def main():
             time.sleep(2)
 
         except Exception as e:
-            print("Ошибка:", str(e)[:500])
+            print("Ошибка обработки:", str(e)[:400])
 
     print("=== ПРОВЕРКА ЗАВЕРШЕНА ===")
 
