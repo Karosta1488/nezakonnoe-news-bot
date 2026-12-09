@@ -13,7 +13,7 @@ SOURCE_URL = "https://t.me/s/rhymesplus"
 SEEN_FILE = "seen.json"
 
 HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120.0 Safari/537.36"
+    "User-Agent": "Mozilla/5.0 Chrome/120.0 Safari/537.36"
 }
 
 API = f"https://api.telegram.org/bot{TOKEN}"
@@ -22,27 +22,55 @@ API = f"https://api.telegram.org/bot{TOKEN}"
 def clean_text(text):
     text = text or ""
 
-    # Убираем упоминание и ссылки исходного канала
+    # Удаляем все ссылки и юзернеймы
     patterns = [
-        r"(?i)@rhymesplus\b",
-        r"(?i)(?:https?://)?t\.me/(?:s/)?rhymesplus(?:/\d+)?/?",
-        r"(?i)Рифмы\s*(?:и|&)\s*Панчи",
+        r"(?i)\b(?:https?://|http://|www\.)\S+",
+        r"(?i)\b(?:t\.me|telegram\.me)/\S+",
+        r"(?<![\w])@[A-Za-z0-9_]{3,}",
+        r"(?i)\b[a-z0-9][a-z0-9.-]*\.(?:com|ru|net|org|io|me|рф)(?:/\S*)?",
     ]
 
     for pattern in patterns:
         text = re.sub(pattern, "", text)
 
+    # Убираем название исходного канала
+    text = re.sub(
+        r"(?i)Рифмы\s*(?:и|&)\s*Панчи",
+        "",
+        text
+    )
+
     text = re.sub(r"[ \t]+", " ", text)
+    text = re.sub(r" *\n *", "\n", text)
     text = re.sub(r"\n\s*\n\s*\n+", "\n\n", text)
 
-    return text.strip()
+    return text.strip(" \n\t|—–-")
+
+
+def is_ad_or_service_post(text):
+    value = (text or "").lower()
+
+    blocked_phrases = [
+        "channel created",
+        "нажми на ссылку",
+        "подпишись на канал",
+        "подпишитесь на канал",
+        "сетка наших каналов",
+        "нужна реклама",
+        "купить рекламу",
+        "реклама в канале",
+        "изучи информацию",
+        "от создателей",
+        "для сотрудничества",
+    ]
+
+    return any(phrase in value for phrase in blocked_phrases)
 
 
 def load_seen():
     try:
         with open(SEEN_FILE, "r", encoding="utf-8") as file:
-            data = json.load(file)
-            return set(data)
+            return set(json.load(file))
     except (OSError, ValueError):
         return set()
 
@@ -79,10 +107,7 @@ def get_photo_urls(message):
 
     for element in message.select(".tgme_widget_message_photo_wrap"):
         style = element.get("style", "")
-        match = re.search(
-            r"""url\(['"]?(.*?)['"]?\)""",
-            style
-        )
+        match = re.search(r"""url\(['"]?(.*?)['"]?\)""", style)
 
         if match:
             url = urljoin("https://t.me", match.group(1))
@@ -121,12 +146,7 @@ def read_posts():
         text = ""
 
         if text_element:
-            # Убираем ссылки на сам исходный паблик
-            for link in text_element.select("a[href]"):
-                href = link.get("href", "")
-                if "rhymesplus" in href.lower():
-                    link.decompose()
-
+            # Ссылки удалятся при очистке текста
             text = text_element.get_text("\n", strip=True)
 
         text = clean_text(text)
@@ -140,7 +160,7 @@ def read_posts():
         )
 
         if video_marker and not video_url:
-            print("Видео недоступно через публичную страницу:", post_id)
+            print("Видео недоступно:", post_id)
             continue
 
         posts[post_id] = {
@@ -177,7 +197,6 @@ def send_text(text):
     if not text:
         return True
 
-    # Telegram ограничивает длину одного сообщения
     chunks = [
         text[i:i + 4000]
         for i in range(0, len(text), 4000)
@@ -205,10 +224,11 @@ def download_media(url):
     response.raise_for_status()
 
     if len(response.content) > 49 * 1024 * 1024:
-        raise ValueError("Файл слишком большой для отправки ботом")
+        raise ValueError("Файл слишком большой")
 
     return response.content, response.headers.get(
-        "Content-Type", "application/octet-stream"
+        "Content-Type",
+        "application/octet-stream"
     )
 
 
@@ -274,7 +294,6 @@ def publish(post):
     photo_urls = post["photos"]
 
     if not text and not video_url and not photo_urls:
-        print("Пустая публикация:", post["id"])
         return False
 
     try:
@@ -294,8 +313,7 @@ def publish(post):
                 return False
 
             if len(text) > 1024:
-                if not send_text(text[1024:]):
-                    return False
+                return send_text(text[1024:])
 
             return True
 
@@ -304,33 +322,49 @@ def publish(post):
                 return False
 
             if len(text) > 1024:
-                if not send_text(text[1024:]):
-                    return False
+                return send_text(text[1024:])
 
             return True
 
         return send_text(text)
 
     except Exception as error:
-        print("Ошибка публикации", post["id"], error)
+        print("Ошибка публикации:", post["id"], error)
         return False
 
 
 def main():
     seen = load_seen()
 
-    print("Проверяем публичный канал...")
+    print("Проверяем канал...")
 
     try:
         posts = read_posts()
     except Exception as error:
-        print("Ошибка чтения канала:", error)
+        print("Ошибка чтения:", error)
         return
 
     new_posts = [
         post for post in posts
         if post["id"] not in seen
     ]
+
+    filtered_posts = []
+
+    for post in new_posts:
+        if is_ad_or_service_post(post["text"]):
+            seen.add(post["id"])
+            print("Пропущена реклама:", post["id"])
+            continue
+
+        if not post["text"] and not post["video"] and not post["photos"]:
+            seen.add(post["id"])
+            print("Пропущена пустая публикация:", post["id"])
+            continue
+
+        filtered_posts.append(post)
+
+    new_posts = filtered_posts
 
     print("Новых публикаций:", len(new_posts))
 
@@ -340,8 +374,7 @@ def main():
             save_seen(seen)
             print("Опубликовано:", post["id"])
         else:
-            print("Не опубликовано, повторим при следующей проверке:",
-                  post["id"])
+            print("Ошибка публикации:", post["id"])
 
         time.sleep(2)
 
