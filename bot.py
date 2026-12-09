@@ -1,14 +1,13 @@
-
 import os
 import re
 import html
 import json
 import calendar
+import difflib
 import requests
 import feedparser
 
 from html.parser import HTMLParser
-from urllib.parse import urlparse
 
 TOKEN = os.environ["BOT_TOKEN"]
 CHANNEL = "@nezaconnoe"
@@ -21,17 +20,17 @@ FEEDS = [
 ]
 
 HEADERS = {
-    "User-Agent": "Mozilla/5.0 (compatible; NewsBot/1.0)"
+    "User-Agent": "Mozilla/5.0"
 }
 
 
-class PageParser(HTMLParser):
+class ArticleParser(HTMLParser):
     def __init__(self):
         super().__init__(convert_charrefs=True)
         self.meta = {}
         self.paragraphs = []
         self.current = []
-        self.in_paragraph = False
+        self.in_p = False
         self.skip = 0
 
     def handle_starttag(self, tag, attrs):
@@ -43,43 +42,86 @@ class PageParser(HTMLParser):
                 or attrs.get("name")
                 or ""
             ).lower()
-
-            value = attrs.get("content", "")
-
-            if key and value:
-                self.meta[key] = value
+            if key and attrs.get("content"):
+                self.meta[key] = attrs["content"]
 
         if tag in ("script", "style", "noscript"):
             self.skip += 1
 
         if tag == "p" and self.skip == 0:
-            self.in_paragraph = True
+            self.in_p = True
             self.current = []
 
     def handle_endtag(self, tag):
         if tag in ("script", "style", "noscript"):
             self.skip = max(0, self.skip - 1)
 
-        if tag == "p" and self.in_paragraph:
-            paragraph = clean_text(" ".join(self.current))
-
-            if len(paragraph) > 60:
-                self.paragraphs.append(paragraph)
-
-            self.in_paragraph = False
+        if tag == "p" and self.in_p:
+            text = clean(self.current_text())
+            if len(text) > 60:
+                self.paragraphs.append(text)
+            self.in_p = False
             self.current = []
 
     def handle_data(self, data):
-        if self.skip == 0 and self.in_paragraph:
+        if self.skip == 0 and self.in_p:
             self.current.append(data)
 
+    def current_text(self):
+        return " ".join(self.current)
 
-def clean_text(value):
+
+def clean(value):
     value = html.unescape(value or "")
     value = re.sub(r"<[^>]*>", " ", value)
     value = re.sub(r"&nbsp;?", " ", value)
     value = re.sub(r"\s+", " ", value)
     return value.strip()
+
+
+def normalize(value):
+    value = clean(value).lower()
+    value = re.sub(r"[^\w\s]", " ", value)
+    return re.sub(r"\s+", " ", value).strip()
+
+
+def remove_title_repeat(title, description):
+    title_norm = normalize(title)
+    desc_norm = normalize(description)
+
+    if not desc_norm:
+        return ""
+
+    # Полное совпадение или почти полное совпадение.
+    similarity = difflib.SequenceMatcher(
+        None, title_norm, desc_norm
+    ).ratio()
+
+    if similarity > 0.78:
+        return ""
+
+    # Удаляем заголовок в начале описания.
+    if desc_norm.startswith(title_norm):
+        description = clean(description)[len(clean(title)):].strip(
+            " .,:;—–-"
+        )
+
+    # Проверяем, не повторяется ли заголовок в начале.
+    words = clean(description).split()
+    title_words = clean(title).split()
+
+    if len(words) >= len(title_words) and len(title_words) >= 4:
+        beginning = " ".join(words[:len(title_words)])
+        ratio = difflib.SequenceMatcher(
+            None,
+            normalize(title),
+            normalize(beginning)
+        ).ratio()
+
+        if ratio > 0.78:
+            description = " ".join(words[len(title_words):])
+
+    return clean(description)
 
 
 def load_seen():
@@ -95,41 +137,30 @@ def save_seen(seen):
         json.dump(sorted(seen), f, ensure_ascii=False)
 
 
-def get_article_description(item, link):
-    # Сначала пробуем описание из RSS.
-    rss_description = clean_text(
-        item.get("summary", "")
-    )
+def get_description(item, link, title):
+    rss_text = clean(item.get("summary", ""))
+    rss_text = remove_title_repeat(title, rss_text)
 
-    title = clean_text(item.get("title", ""))
+    if len(rss_text) >= 180:
+        return rss_text[:1000]
 
-    if rss_description.lower().startswith(title.lower()):
-        rss_description = rss_description[len(title):].strip(" -–—:|")
-
-    if len(rss_description) >= 180:
-        return rss_description[:900]
-
-    # Если RSS не дал нормального описания,
-    # пробуем получить его со страницы статьи.
     try:
         response = requests.get(
             link,
             headers=HEADERS,
-            timeout=15,
+            timeout=20,
             allow_redirects=True
         )
 
         if response.status_code != 200:
             return ""
 
-        content_type = response.headers.get(
+        if "html" not in response.headers.get(
             "Content-Type", ""
-        ).lower()
-
-        if "html" not in content_type:
+        ).lower():
             return ""
 
-        parser = PageParser()
+        parser = ArticleParser()
         parser.feed(response.text)
 
         for key in (
@@ -137,29 +168,27 @@ def get_article_description(item, link):
             "description",
             "twitter:description"
         ):
-            description = clean_text(parser.meta.get(key, ""))
+            description = clean(parser.meta.get(key, ""))
+            description = remove_title_repeat(title, description)
 
             if len(description) >= 180:
-                return description[:900]
+                return description[:1000]
 
         paragraphs = parser.paragraphs
+        description = " ".join(paragraphs[:5])
+        description = remove_title_repeat(title, description)
 
-        if paragraphs:
-            description = " ".join(paragraphs[:4])
-            description = clean_text(description)
-
-            if len(description) >= 180:
-                return description[:900]
+        if len(description) >= 180:
+            return description[:1000]
 
     except requests.RequestException as error:
-        print("Не удалось прочитать статью:", error)
+        print("Ошибка чтения статьи:", error)
 
     return ""
 
 
 def get_media(item):
     candidates = []
-
     candidates.extend(item.get("media_content", []))
     candidates.extend(item.get("enclosures", []))
 
@@ -195,24 +224,32 @@ def send_text(message):
 
 
 def publish(item, link):
-    title = clean_text(item.get("title", ""))
+    title = clean(item.get("title", ""))
 
     if not title:
         return False
 
-    description = get_article_description(item, link)
+    description = get_description(item, link, title)
 
-    # Не публикуем короткие и пустые новости.
     if len(description) < 180:
-        print("Пропуск: нет содержательного описания:", title)
+        print("Пропуск: описание пустое или повторяет заголовок:", title)
         return False
 
-    # Убираем повтор заголовка в начале описания.
-    if description.lower().startswith(title.lower()):
-        description = description[len(title):].strip(" -–—:|")
+    # Убираем повторяющиеся предложения.
+    sentences = re.split(r"(?<=[.!?])\s+", description)
+    unique_sentences = []
+    seen_sentences = set()
+
+    for sentence in sentences:
+        key = normalize(sentence)
+        if key and key not in seen_sentences:
+            unique_sentences.append(sentence)
+            seen_sentences.add(key)
+
+    description = " ".join(unique_sentences).strip()
 
     if len(description) < 180:
-        print("Пропуск: описание слишком короткое:", title)
+        print("Пропуск: после очистки мало информации:", title)
         return False
 
     message = (
@@ -258,12 +295,10 @@ def publish(item, link):
             return True
 
         print("Ошибка медиа:", result)
-
-        # Если медиа не отправилось, пробуем отправить текст.
         return send_text(message)
 
     except (requests.RequestException, ValueError) as error:
-        print("Ошибка публикации:", error)
+        print("Ошибка отправки:", error)
 
         if media_type:
             try:
@@ -292,17 +327,15 @@ def main():
         except Exception as error:
             print("Ошибка RSS:", error)
 
-    def publication_date(pair):
+    def get_date(pair):
         published = pair[1].get("published_parsed")
-
         if published:
             return calendar.timegm(published)
-
         return 0
 
     sorted_articles = sorted(
         articles.items(),
-        key=publication_date,
+        key=get_date,
         reverse=True
     )
 
@@ -312,7 +345,7 @@ def main():
 
         if publish(item, link):
             seen.add(link)
-            print("Новость опубликована:", item.get("title"))
+            print("Опубликовано:", item.get("title"))
             break
 
     save_seen(seen)
