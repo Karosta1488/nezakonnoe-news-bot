@@ -3,6 +3,9 @@ import re
 import html
 import json
 import time
+import calendar
+from html.parser import HTMLParser
+
 import feedparser
 import requests
 
@@ -16,70 +19,114 @@ FEEDS = [
     "https://news.google.com/rss/search?q=ограбление+OR+мошенничество&hl=ru&gl=RU&ceid=RU:ru"
 ]
 
-seen = set()
+class TextExtractor(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.parts = []
 
-if os.path.exists(SEEN_FILE):
+    def handle_data(self, data):
+        self.parts.append(data)
+
+    def get_text(self):
+        return " ".join(self.parts)
+
+
+def clean_text(value):
+    value = html.unescape(value or "")
+    parser = TextExtractor()
+
     try:
-        with open(SEEN_FILE, "r", encoding="utf-8") as f:
-            seen = set(json.load(f))
-    except (json.JSONDecodeError, OSError):
-        seen = set()
+        parser.feed(value)
+        value = parser.get_text()
+    except Exception:
+        value = re.sub(r"<[^>]*>", " ", value)
+
+    value = html.unescape(value)
+    value = re.sub(r"\s+", " ", value)
+    return value.strip()
+
+
+def load_seen():
+    if not os.path.exists(SEEN_FILE):
+        return set()
+
+    try:
+        with open(SEEN_FILE, "r", encoding="utf-8") as file:
+            return set(json.load(file))
+    except (OSError, ValueError):
+        return set()
+
+
+def save_seen(seen):
+    with open(SEEN_FILE, "w", encoding="utf-8") as file:
+        json.dump(sorted(seen), file, ensure_ascii=False)
+
 
 def get_media(item):
-    for media in item.get("media_content", []):
-        url = media.get("url", "")
-        media_type = media.get("type", "").lower()
-        if url and media_type.startswith("image/"):
-            return "photo", url
-        if url and media_type.startswith("video/"):
-            return "video", url
+    candidates = []
 
-    for enclosure in item.get("enclosures", []):
-        url = enclosure.get("href") or enclosure.get("url", "")
-        media_type = enclosure.get("type", "").lower()
-        if url and media_type.startswith("image/"):
+    for media in item.get("media_content", []):
+        candidates.append(media)
+
+    for media in item.get("media_thumbnail", []):
+        candidates.append(media)
+
+    for media in item.get("enclosures", []):
+        candidates.append(media)
+
+    for media in candidates:
+        url = media.get("url") or media.get("href", "")
+        media_type = media.get("type", "").lower()
+
+        if not url.startswith("https://") and not url.startswith("http://"):
+            continue
+
+        if media_type.startswith("image/"):
             return "photo", url
-        if url and media_type.startswith("video/"):
+
+        if media_type.startswith("video/"):
             return "video", url
 
     return None, None
 
-items = {}
 
-for feed_url in FEEDS:
-    feed = feedparser.parse(feed_url)
-    for item in feed.entries:
-        link = item.get("link", "")
-        title = item.get("title", "")
-        if link and title:
-            items[link] = item
+def send_message(text):
+    return requests.post(
+        f"https://api.telegram.org/bot{TOKEN}/sendMessage",
+        json={
+            "chat_id": CHANNEL,
+            "text": text,
+            "parse_mode": "HTML",
+            "link_preview_options": {"is_disabled": False}
+        },
+        timeout=40
+    )
 
-def published_time(item):
-    published = item.get("published_parsed")
-    if published:
-        return time.mktime(published)
-    return 0
 
-new_items = sorted(
-    items.items(),
-    key=lambda pair: published_time(pair[1]),
-    reverse=True
-)
+def send_news(item, link):
+    title = clean_text(item.get("title", ""))
+    summary = clean_text(item.get("summary", ""))
 
-for link, item in new_items:
-    if link in seen:
-        continue
+    if not title:
+        return False
 
-    title = html.escape(item.get("title", ""))
-    summary = re.sub(r"<[^>]+>", "", item.get("summary", ""))
-    summary = html.escape(summary[:650])
+    # Убираем повтор заголовка в начале описания.
+    if summary.lower().startswith(title.lower()):
+        summary = summary[len(title):].strip(" -–—:|")
+
+    title_html = html.escape(title)
+    summary_html = html.escape(summary[:550])
+    link_html = html.escape(link, quote=True)
 
     message = (
         "🚨 <b>НЕЗАКОННОЕ</b>\n\n"
-        f"<b>{title}</b>\n\n"
-        f"{summary}\n\n"
-        f"📰 <a href='{html.escape(link, quote=True)}'>Источник</a>"
+        f"<b>{title_html}</b>"
     )
+
+    if summary_html:
+        message += f"\n\n{summary_html}"
+
+    message += f"\n\n📰 <a href='{link_html}'>Источник</a>"
 
     media_type, media_url = get_media(item)
 
@@ -93,8 +140,9 @@ for link, item in new_items:
                     "caption": message[:1024],
                     "parse_mode": "HTML"
                 },
-                timeout=40
+                timeout=60
             )
+
         elif media_type == "video":
             response = requests.post(
                 f"https://api.telegram.org/bot{TOKEN}/sendVideo",
@@ -104,30 +152,83 @@ for link, item in new_items:
                     "caption": message[:1024],
                     "parse_mode": "HTML"
                 },
-                timeout=60
+                timeout=90
             )
+
         else:
-            response = requests.post(
-                f"https://api.telegram.org/bot{TOKEN}/sendMessage",
-                json={
-                    "chat_id": CHANNEL,
-                    "text": message,
-                    "parse_mode": "HTML",
-                    "link_preview_options": {"is_disabled": False}
-                },
-                timeout=40
-            )
+            response = send_message(message)
 
         result = response.json()
 
         if response.ok and result.get("ok"):
+            return True
+
+        print("Ошибка отправки медиа:", result)
+
+        # Если медиа не удалось отправить, пробуем отправить текст.
+        if media_type:
+            fallback = send_message(message)
+            return fallback.ok and fallback.json().get("ok", False)
+
+    except (requests.RequestException, ValueError) as error:
+        print("Ошибка Telegram:", error)
+
+        if media_type:
+            try:
+                fallback = send_message(message)
+                return fallback.ok and fallback.json().get("ok", False)
+            except requests.RequestException as fallback_error:
+                print("Ошибка текстовой отправки:", fallback_error)
+
+    return False
+
+
+def main():
+    seen = load_seen()
+    items = {}
+
+    for feed_url in FEEDS:
+        try:
+            feed = feedparser.parse(feed_url)
+
+            for item in feed.entries:
+                link = item.get("link", "")
+                title = item.get("title", "")
+
+                if link and title:
+                    items[link] = item
+
+        except Exception as error:
+            print("Ошибка RSS:", error)
+
+    def sort_time(pair):
+        published = pair[1].get("published_parsed")
+
+        if published:
+            return calendar.timegm(published)
+
+        return 0
+
+    new_items = sorted(
+        items.items(),
+        key=sort_time,
+        reverse=True
+    )
+
+    published_count = 0
+
+    for link, item in new_items:
+        if link in seen:
+            continue
+
+        if send_news(item, link):
             seen.add(link)
+            published_count += 1
             break
-        else:
-            print("Telegram error:", result)
 
-    except requests.RequestException as error:
-        print("Sending error:", error)
+    save_seen(seen)
+    print("Новых публикаций:", published_count)
 
-with open(SEEN_FILE, "w", encoding="utf-8") as f:
-    json.dump(list(seen), f, ensure_ascii=False)
+
+if __name__ == "__main__":
+    main()
