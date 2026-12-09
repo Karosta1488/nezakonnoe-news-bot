@@ -6,7 +6,7 @@ import json
 import feedparser
 import requests
 
-TOKEN = os.environ["8638822916:AAFzDNjW2KHgGznng37GoV-4PQqglcpq-1o"]
+TOKEN = os.environ["BOT_TOKEN"]
 CHANNEL = "@nezaconnoe"
 SEEN_FILE = "seen.json"
 
