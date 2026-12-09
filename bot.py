@@ -1,24 +1,63 @@
-
 import os
 import re
 import json
 import time
-import requests
-
-from bs4 import BeautifulSoup
+import hashlib
+from datetime import datetime
+from difflib import SequenceMatcher
 from urllib.parse import urljoin
+
+import requests
+from bs4 import BeautifulSoup
 
 TOKEN = os.environ["BOT_TOKEN"]
 CHANNEL = "@nezaconnoe"
-
 SOURCES = ["rhymesplus", "rhymestg"]
 SEEN_FILE = "seen.json"
 
 HEADERS = {
     "User-Agent": "Mozilla/5.0 Chrome/120.0 Safari/537.36"
 }
-
+SESSION = requests.Session()
+SESSION.headers.update(HEADERS)
 API = f"https://api.telegram.org/bot{TOKEN}"
+
+AD_PATTERNS = [
+    r"\bchannel created\b",
+    r"нажми(?:те)? на ссылку",
+    r"подпиш(?:ись|итесь)",
+    r"сетка каналов",
+    r"наши каналы",
+    r"нужна реклама",
+    r"купить рекламу",
+    r"реклама в канале",
+    r"для сотрудничества",
+    r"по вопросам рекламы",
+    r"прайс на рекламу",
+    r"стоимость рекламы",
+    r"рекламное размещение",
+    r"переходи(?:те)? в наш канал",
+    r"вступай(?:те)? в нашу группу",
+    r"подписывайся на нас",
+]
+
+GIVEAWAY_PATTERNS = [
+    r"\bконкурс\w*\b",
+    r"\bрозыгрыш\w*\b",
+    r"\bразыгрыва\w*\b",
+    r"\bразыграем\b",
+    r"\bgiveaway\b",
+    r"\bпобедител\w*\b",
+    r"\bучаствуй(?:те)?\b",
+    r"\bусловия участия\b",
+    r"\bитоги розыгрыша\b",
+    r"\bполучи(?:те)? подарок\b",
+    r"\bподарок за подписку\b",
+    r"\bотметь(?:те)? друз\w*\b",
+    r"\bрепостни(?:те)?\b",
+    r"\bголосовани\w*\b",
+    r"\bопрос дня\b",
+]
 
 
 def clean_text(text):
@@ -48,44 +87,69 @@ def clean_text(text):
     return text.strip(" \n\t|—–-")
 
 
-def is_ad_or_service_post(text):
+def blocked_reason(text):
     value = (text or "").lower()
 
-    blocked_phrases = [
-        "channel created",
-        "нажми на ссылку",
-        "подпишись на канал",
-        "подпишитесь на канал",
-        "сетка наших каналов",
-        "наши каналы",
-        "нужна реклама",
-        "купить рекламу",
-        "реклама в канале",
-        "для сотрудничества",
-        "по вопросам рекламы",
-        "прайс на рекламу",
-        "стоимость рекламы",
-        "рекламное размещение",
-        "переходи в наш канал",
-        "вступай в нашу группу",
-        "подписывайся на нас",
-    ]
+    for pattern in AD_PATTERNS:
+        if re.search(pattern, value, re.I):
+            return "реклама или служебный пост"
 
-    return any(phrase in value for phrase in blocked_phrases)
+    for pattern in GIVEAWAY_PATTERNS:
+        if re.search(pattern, value, re.I):
+            return "конкурс, розыгрыш или опрос"
+
+    return None
+
+
+def normalize_text(text):
+    value = (text or "").lower()
+    value = re.sub(
+        r"https?://\S+|www\.\S+|t\.me/\S+|@[a-z0-9_]+",
+        " ",
+        value
+    )
+    value = re.sub(r"[^a-zа-яё0-9]+", " ", value, flags=re.I)
+    return re.sub(r"\s+", " ", value).strip()
+
+
+def fingerprint(text):
+    value = normalize_text(text)
+
+    if len(value) < 35:
+        return None
+
+    digest = hashlib.sha256(
+        value.encode("utf-8")
+    ).hexdigest()
+
+    return "fp:" + digest
 
 
 def load_seen():
     try:
         with open(SEEN_FILE, "r", encoding="utf-8") as file:
             data = json.load(file)
-            return set(data) if isinstance(data, list) else set()
+
+            if isinstance(data, list):
+                return set(str(x) for x in data)
+
+            if isinstance(data, dict):
+                return set(str(x) for x in data.get("seen", []))
+
     except (OSError, ValueError):
-        return set()
+        pass
+
+    return set()
 
 
 def save_seen(seen):
+    values = sorted(seen)
+
+    if len(values) > 8000:
+        values = values[-8000:]
+
     with open(SEEN_FILE, "w", encoding="utf-8") as file:
-        json.dump(sorted(seen), file, ensure_ascii=False)
+        json.dump(values, file, ensure_ascii=False)
 
 
 def get_post_id(message):
@@ -93,19 +157,38 @@ def get_post_id(message):
     return value.split("/")[-1] if "/" in value else ""
 
 
+def get_post_time(message, telegram_id):
+    node = message.select_one(
+        ".tgme_widget_message_date time"
+    )
+
+    if node and node.get("datetime"):
+        try:
+            return datetime.fromisoformat(
+                node["datetime"].replace("Z", "+00:00")
+            ).timestamp()
+        except ValueError:
+            pass
+
+    return float(telegram_id)
+
+
 def get_video_url(message):
     video = message.select_one("video")
 
-    if video:
-        url = video.get("src") or video.get("data-src")
+    if not video:
+        return None
 
-        if not url:
-            source = video.select_one("source")
-            if source:
-                url = source.get("src")
+    url = video.get("src") or video.get("data-src")
 
-        if url:
-            return urljoin("https://t.me", url)
+    if not url:
+        source = video.select_one("source")
+
+        if source:
+            url = source.get("src") or source.get("data-src")
+
+    if url and not url.startswith("blob:"):
+        return urljoin("https://t.me", url)
 
     return None
 
@@ -113,12 +196,18 @@ def get_video_url(message):
 def get_photo_urls(message):
     urls = []
 
-    for element in message.select(".tgme_widget_message_photo_wrap"):
+    for element in message.select(
+        ".tgme_widget_message_photo_wrap"
+    ):
         style = element.get("style", "")
-        match = re.search(r"""url\(['"]?(.*?)['"]?\)""", style)
+        match = re.search(
+            r"""url\(['"]?(.*?)['"]?\)""",
+            style
+        )
 
         if match:
             url = urljoin("https://t.me", match.group(1))
+
             if url not in urls:
                 urls.append(url)
 
@@ -126,73 +215,72 @@ def get_photo_urls(message):
 
 
 def read_posts(source):
-    source_url = f"https://t.me/s/{source}"
-
-    response = requests.get(
-        source_url,
-        headers=HEADERS,
-        timeout=30
+    response = SESSION.get(
+        f"https://t.me/s/{source}",
+        timeout=35
     )
     response.raise_for_status()
 
     soup = BeautifulSoup(response.text, "html.parser")
     posts = []
 
-    for wrapper in soup.select(".tgme_widget_message_wrap"):
-        message = wrapper.select_one(".tgme_widget_message")
+    for wrapper in soup.select(
+        ".tgme_widget_message_wrap"
+    ):
+        message = wrapper.select_one(
+            ".tgme_widget_message"
+        )
 
         if not message:
             continue
 
         telegram_id = get_post_id(message)
 
-        if not telegram_id:
+        if not telegram_id or not telegram_id.isdigit():
             continue
 
         text_element = message.select_one(
             ".tgme_widget_message_text"
         )
 
-        text = ""
-
-        if text_element:
-            text = text_element.get_text("\n", strip=True)
-
-        text = clean_text(text)
-
-        video_url = get_video_url(message)
-        photo_urls = get_photo_urls(message)
-
-        video_marker = message.select_one(
-            ".tgme_widget_message_video, "
-            ".tgme_widget_message_video_player"
+        raw_text = (
+            text_element.get_text("\n", strip=True)
+            if text_element else ""
         )
-
-        if video_marker and not video_url:
-            print("Видео недоступно:", source, telegram_id)
-            continue
 
         posts.append({
             "id": f"{source}:{telegram_id}",
             "telegram_id": int(telegram_id),
             "source": source,
-            "text": text,
-            "video": video_url,
-            "photos": photo_urls
+            "text": clean_text(raw_text),
+            "video": get_video_url(message),
+            "video_marker": bool(message.select_one(
+                ".tgme_widget_message_video, "
+                ".tgme_widget_message_video_player"
+            )),
+            "photos": get_photo_urls(message),
+            "timestamp": get_post_time(message, telegram_id),
         })
 
-    return sorted(posts, key=lambda post: post["telegram_id"])
+    return sorted(
+        posts,
+        key=lambda post: post["timestamp"]
+    )
 
 
 def telegram_request(method, data=None, files=None):
-    response = requests.post(
+    response = SESSION.post(
         f"{API}/{method}",
         data=data,
         files=files,
         timeout=120
     )
 
-    result = response.json()
+    try:
+        result = response.json()
+    except ValueError:
+        print("Telegram вернул неверный ответ:", response.text[:300])
+        return False
 
     if not response.ok or not result.get("ok"):
         print("Ошибка Telegram:", result)
@@ -224,19 +312,18 @@ def send_text(text):
 
 
 def download_media(url):
-    response = requests.get(
-        url,
-        headers=HEADERS,
-        timeout=90
-    )
+    response = SESSION.get(url, timeout=90)
     response.raise_for_status()
 
     if len(response.content) > 49 * 1024 * 1024:
         raise ValueError("Файл слишком большой")
 
-    return response.content, response.headers.get(
-        "Content-Type",
-        "application/octet-stream"
+    return (
+        response.content,
+        response.headers.get(
+            "Content-Type",
+            "application/octet-stream"
+        )
     )
 
 
@@ -254,7 +341,11 @@ def send_photo_group(photo_urls, caption):
                     "caption": caption[:1024]
                 },
                 {
-                    "photo": ("photo.jpg", content, content_type)
+                    "photo": (
+                        "photo.jpg",
+                        content,
+                        content_type
+                    )
                 }
             )
 
@@ -275,6 +366,7 @@ def send_photo_group(photo_urls, caption):
                     item["caption"] = caption[:1024]
 
                 media.append(item)
+
                 files[key] = (
                     f"{key}.jpg",
                     content,
@@ -298,47 +390,62 @@ def send_photo_group(photo_urls, caption):
 
 def publish(post):
     text = post["text"]
-    video_url = post["video"]
-    photo_urls = post["photos"]
 
-    if not text and not video_url and not photo_urls:
+    if not text and not post["video"] and not post["photos"]:
         return False
 
-    try:
-        if video_url:
-            content, content_type = download_media(video_url)
+    if post["video"]:
+        try:
+            content, content_type = download_media(
+                post["video"]
+            )
 
-            if not telegram_request(
+            if telegram_request(
                 "sendVideo",
                 {
                     "chat_id": CHANNEL,
                     "caption": text[:1024]
                 },
                 {
-                    "video": ("video.mp4", content, content_type)
+                    "video": (
+                        "video.mp4",
+                        content,
+                        content_type
+                    )
                 }
             ):
-                return False
+                if len(text) > 1024:
+                    return send_text(text[1024:])
 
-            if len(text) > 1024:
-                return send_text(text[1024:])
+                return True
 
-            return True
+        except Exception as error:
+            print(
+                "Видео недоступно, пробую отправить текст:",
+                post["id"],
+                error
+            )
 
-        if photo_urls:
-            if not send_photo_group(photo_urls, text):
-                return False
+    if post["photos"]:
+        try:
+            if send_photo_group(post["photos"], text):
+                if len(text) > 1024:
+                    return send_text(text[1024:])
 
-            if len(text) > 1024:
-                return send_text(text[1024:])
+                return True
 
-            return True
+        except Exception as error:
+            print(
+                "Фото недоступно, пробую отправить текст:",
+                post["id"],
+                error
+            )
 
+    if text:
         return send_text(text)
 
-    except Exception as error:
-        print("Ошибка публикации:", post["id"], error)
-        return False
+    print("Нет доступного текста или медиа:", post["id"])
+    return False
 
 
 def main():
@@ -350,8 +457,15 @@ def main():
     for source in SOURCES:
         try:
             posts = read_posts(source)
-            print(source, "- найдено публикаций:", len(posts))
+
+            print(
+                source,
+                "- найдено публикаций:",
+                len(posts)
+            )
+
             all_posts.extend(posts)
+
         except Exception as error:
             print("Ошибка чтения", source, ":", error)
 
@@ -359,17 +473,38 @@ def main():
         print("Публикаций не получено.")
         return
 
-    # Первый запуск новой версии: запоминаем старые публикации,
-    # чтобы не пересылать историю повторно.
-    if not any(":" in item for item in seen):
+    # Однократная настройка новой версии:
+    # запоминаем текущую историю, не пересылая старые посты.
+    if "dedup-v2-initialized" not in seen:
         for post in all_posts:
             seen.add(post["id"])
 
+            fp = fingerprint(post["text"])
+
+            if fp:
+                seen.add(fp)
+
+        seen.add("dedup-v2-initialized")
         save_seen(seen)
+
         print("Первичная настройка завершена.")
-        print("Существующие публикации запомнены.")
-        print("Новые новости начнут отправляться со следующей проверки.")
+        print("Старые публикации запомнены.")
+        print("Новые новости будут проверяться автоматически.")
         return
+
+    # Восстанавливаем отпечатки уже известных публикаций.
+    for post in all_posts:
+        if post["id"] in seen:
+            fp = fingerprint(post["text"])
+
+            if fp:
+                seen.add(fp)
+
+    known_texts = [
+        item[5:]
+        for item in seen
+        if item.startswith("txt:")
+    ]
 
     new_posts = [
         post for post in all_posts
@@ -377,30 +512,88 @@ def main():
     ]
 
     new_posts.sort(
-        key=lambda post: post["telegram_id"]
+        key=lambda post: (
+            post["timestamp"],
+            post["source"],
+            post["telegram_id"]
+        )
     )
 
     print("Новых публикаций:", len(new_posts))
 
     for post in new_posts:
-        if is_ad_or_service_post(post["text"]):
+        text_value = normalize_text(post["text"])
+        fp = fingerprint(post["text"])
+
+        # Защита от одинаковых новостей из двух каналов.
+        duplicate = bool(fp and fp in seen)
+
+        if not duplicate and len(text_value) >= 60:
+            for old_text in known_texts:
+                if SequenceMatcher(
+                    None,
+                    text_value,
+                    old_text
+                ).ratio() >= 0.88:
+                    duplicate = True
+                    break
+
+        if duplicate:
             seen.add(post["id"])
-            print("Пропущена реклама:", post["id"])
+            print("ДУБЛЬ пропущен:", post["id"])
             continue
 
-        if not post["text"] and not post["video"] and not post["photos"]:
+        reason = blocked_reason(post["text"])
+
+        if reason:
             seen.add(post["id"])
-            print("Пропущена пустая публикация:", post["id"])
+
+            if fp:
+                seen.add(fp)
+
+            print(
+                "ПРОПУСК:",
+                reason,
+                "|",
+                post["id"]
+            )
             continue
+
+        if post["video_marker"] and not post["video"]:
+            print(
+                "Видео недоступно в превью:",
+                post["id"],
+                "- отправляю текст/фото, если доступны"
+            )
 
         if publish(post):
             seen.add(post["id"])
-            save_seen(seen)
-            print("Опубликовано:", post["id"])
-        else:
-            print("Ошибка публикации:", post["id"])
 
-        time.sleep(2)
+            if fp:
+                seen.add(fp)
+
+            if len(text_value) >= 60:
+                seen.add("txt:" + text_value[:1500])
+                known_texts.append(text_value[:1500])
+                known_texts = known_texts[-500:]
+
+            save_seen(seen)
+
+            print(
+                "ОПУБЛИКОВАНО:",
+                post["id"],
+                "из",
+                post["source"]
+            )
+
+        else:
+            print(
+                "Не удалось опубликовать:",
+                post["id"],
+                "- повторим при следующей проверке"
+            )
+
+        time.sleep(1)
 
     save_seen(seen)
     print("Проверка завершена.")
